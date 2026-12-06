@@ -22,6 +22,10 @@
 #import <AudioUnit/AUComponent.h>
 #import <AudioToolbox/AudioToolbox.h>
 
+#if TARGET_OS_IPHONE == 1
+#import <AVFoundation/AVFoundation.h>
+#endif
+
 #if TARGET_OS_IPHONE || TARGET_IPHONE_SIMULATOR
 #import <UIKit/UIKit.h>
 #endif
@@ -42,223 +46,136 @@ NSString *MKAudioDidRestartNotification = @"MKAudioDidRestartNotification";
 @end
 
 #if TARGET_OS_IPHONE == 1
-static void MKAudio_InterruptCallback(void *udata, UInt32 interrupt) {
-    MKAudio *audio = (MKAudio *) udata;
+// Audio session handling, built on AVAudioSession.
+//
+// This replaces the C AudioSession API (deprecated since iOS 7), whose Bluetooth
+// handling (kAudioSessionProperty_OverrideCategoryEnableBluetoothInput) doesn't
+// work reliably on modern iOS: headsets would often play audio, but the built-in
+// mic stayed active, or the route flipped back to the speaker after a reconnect.
 
-    if (interrupt == kAudioSessionBeginInterruption) {
-        [audio stop];
-    } else if (interrupt == kAudioSessionEndInterruption) {
-        UInt32 val = TRUE;
-        OSStatus err = AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryMixWithOthers, sizeof(val), &val);
-        if (err != kAudioSessionNoError) {
-            NSLog(@"MKAudio: unable to set MixWithOthers property in InterruptCallback.");
-        }
-
-        if ([audio _audioShouldBeRunning]) {
-            [audio start];
-        }
-    }
-}
-
-static void MKAudio_AudioInputAvailableCallback(MKAudio *audio, AudioSessionPropertyID prop, UInt32 len, uint32_t *avail) {
-    BOOL audioInputAvailable;
-    UInt32 val;
-    OSStatus err;
-
-    if (avail) {
-        audioInputAvailable = *avail;
-        val = audioInputAvailable ? kAudioSessionCategory_PlayAndRecord : kAudioSessionCategory_MediaPlayback;
-        err = AudioSessionSetProperty(kAudioSessionProperty_AudioCategory, sizeof(val), &val);
-        if (err != kAudioSessionNoError) {
-            NSLog(@"MKAudio: unable to set AudioCategory property.");
-            return;
-        }
-
-        if (val == kAudioSessionCategory_PlayAndRecord) {
-            MKAudioSettings settings;
-            [audio readAudioSettings:&settings];
-            val = 1;
-            if (settings.preferReceiverOverSpeaker) {
-                val = 0;
-            }
-            err = AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryDefaultToSpeaker, sizeof(val), &val);
-            if (err != kAudioSessionNoError) {
-                NSLog(@"MKAudio: unable to set OverrideCategoryDefaultToSpeaker property.");
-                return;
-            }
-        }
-        
-        UInt32 val = TRUE;
-        OSStatus err = AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryMixWithOthers, sizeof(val), &val);
-        if (err != kAudioSessionNoError) {
-            NSLog(@"MKAudio: unable to set MixWithOthers property in AudioInputAvailableCallback.");
-        }
-
-        if ([audio _audioShouldBeRunning]) {
-            [audio restart];
-        } else {
-            [audio stop];
+// Pick the best available input: a Bluetooth headset (HFP) first, then a wired
+// headset or USB mic, otherwise let iOS decide (the built-in mic).
+static void MKAudio_SelectPreferredInput(void) {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSArray *rank = @[ AVAudioSessionPortBluetoothHFP, AVAudioSessionPortHeadsetMic, AVAudioSessionPortUSBAudio, AVAudioSessionPortCarAudio ];
+    AVAudioSessionPortDescription *best = nil;
+    NSUInteger bestRank = NSNotFound;
+    for (AVAudioSessionPortDescription *port in [session availableInputs]) {
+        NSUInteger r = [rank indexOfObject:[port portType]];
+        if (r != NSNotFound && r < bestRank) {
+            best = port;
+            bestRank = r;
         }
     }
-}
 
-static void MKAudio_AudioRouteChangedCallback(MKAudio *audio, AudioSessionPropertyID prop, UInt32 len, NSDictionary *dict) {
-    int reason = [[dict objectForKey:(id)kAudioSession_RouteChangeKey_Reason] intValue];
-    switch (reason) {
-        case kAudioSessionRouteChangeReason_Override:
-        case kAudioSessionRouteChangeReason_CategoryChange:
-        case kAudioSessionRouteChangeReason_NoSuitableRouteForCategory:
-#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 70000
-        case kAudioSessionRouteChangeReason_RouteConfigurationChange:
-#endif
-            NSLog(@"MKAudio: audio route changed, skipping; reason=%i", reason);
-            return;
+    // Only touch the preferred input if it actually changes, so we don't
+    // trigger route-change notifications (and audio restarts) in a loop.
+    AVAudioSessionPortDescription *current = [session preferredInput];
+    if (best == current || [[best UID] isEqualToString:[current UID]]) {
+        return;
     }
 
-    UInt32 val = TRUE;
-    OSStatus err = AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryMixWithOthers, sizeof(val), &val);
-    if (err != kAudioSessionNoError) {
-        NSLog(@"MKAudio: unable to set MixWithOthers property in AudioRouteChangedCallback.");
-    }
-    
-    if ([audio _audioShouldBeRunning]) {
-        NSLog(@"MKAudio: audio route changed, restarting audio; reason=%i", reason);
-        [audio restart];
+    NSError *err = nil;
+    if (![session setPreferredInput:best error:&err]) {
+        NSLog(@"MKAudio: unable to set preferred input %@: %@", [best portName], err);
     } else {
-        NSLog(@"MKAudio: audio route changed, stopping audio (because delegate said so); reason=%i", reason);
-        [audio stop];
-    }
-}
-
-static void MKAudio_SetupAudioSession(MKAudio *audio) {
-    OSStatus err;
-    UInt32 val, valSize;
-    Float64 fval;
-    BOOL audioInputAvailable = YES;
-    
-    // Initialize Audio Session
-    err = AudioSessionInitialize(CFRunLoopGetMain(), kCFRunLoopDefaultMode, MKAudio_InterruptCallback, audio);
-    if (err != kAudioSessionNoError) {
-        NSLog(@"MKAudio: unable to initialize AudioSession.");
-        return;
-    }
-    
-    // Listen for audio route changes
-    err = AudioSessionAddPropertyListener(kAudioSessionProperty_AudioRouteChange,
-                                          (AudioSessionPropertyListener) MKAudio_AudioRouteChangedCallback,
-                                          audio);
-    if (err != kAudioSessionNoError) {
-        NSLog(@"MKAudio: unable to register property listener for AudioRouteChange.");
-        return;
-    }
-    
-    // Listen for audio input availability changes
-    err = AudioSessionAddPropertyListener(kAudioSessionProperty_AudioInputAvailable,
-                                          (AudioSessionPropertyListener)MKAudio_AudioInputAvailableCallback,
-                                          audio);
-    if (err != kAudioSessionNoError) {
-        NSLog(@"MKAudio: unable to register property listener for AudioInputAvailable.");
-        return;
-    }
-    
-    // To be able to select the correct category, we must query whethe audio input is available.
-    valSize = sizeof(UInt32);
-    err = AudioSessionGetProperty(kAudioSessionProperty_AudioInputAvailable, &valSize, &val);
-    if (err != kAudioSessionNoError || valSize != sizeof(UInt32)) {
-        NSLog(@"MKAudio: unable to query for input availability.");
-        return;
-    }
-    
-    // Set the correct category for our Audio Session depending on our current audio input situation.
-    audioInputAvailable = (BOOL) val;
-    val = audioInputAvailable ? kAudioSessionCategory_PlayAndRecord : kAudioSessionCategory_MediaPlayback;
-    err = AudioSessionSetProperty(kAudioSessionProperty_AudioCategory, sizeof(val), &val);
-    if (err != kAudioSessionNoError) {
-        NSLog(@"MKAudio: unable to set AudioCategory property.");
-        return;
-    }
-    
-    if (audioInputAvailable) {
-        // The OverrideCategoryDefaultToSpeaker property makes us output to the speakers of the iOS device
-        // as long as there's not a headset connected. However, if the user prefers the audio to be output
-        // to the receiver, honor that.
-        MKAudioSettings settings;
-        [audio readAudioSettings:&settings];
-        val = 1;
-        if (settings.preferReceiverOverSpeaker) {
-            val = 0;
-        }
-        err = AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryDefaultToSpeaker, sizeof(val), &val);
-        if (err != kAudioSessionNoError) {
-            NSLog(@"MKAudio: unable to set OverrideCategoryDefaultToSpeaker property.");
-            return;
-        }
-    }
-    
-    // Set the preferred hardware sample rate.
-    //
-    // fixme(mkrautz): The AudioSession *can* reject this, in which case we need
-    // to be able to handle whatever input sampling rate is chosen for us. This is
-    // apparently 8KHz on a 1st gen iPhone.
-    fval = SAMPLE_RATE;
-    err = AudioSessionSetProperty(kAudioSessionProperty_PreferredHardwareSampleRate, sizeof(Float64), &fval);
-    if (err != kAudioSessionNoError) {
-        NSLog(@"MKAudio: unable to set preferred hardware sample rate.");
-        return;
-    }
-    
-    if (audioInputAvailable) {
-        // Allow input from Bluetooth devices.
-        val = 1;
-        err = AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryEnableBluetoothInput, sizeof(val), &val);
-        if (err != kAudioSessionNoError) {
-            NSLog(@"MKAudio: unable to enable bluetooth input.");
-            return;
-        }
-    }
-    
-    // Allow us to be mixed with other applications.
-    // It's important that this call comes last, since changing the other OverrideCategory properties
-    // apparently reset the state of this property.
-    val = TRUE;
-    err = AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryMixWithOthers, sizeof(val), &val);
-    if (err != kAudioSessionNoError) {
-        NSLog(@"MKAudio: unable to set MixWithOthers property.");
-        return;
+        NSLog(@"MKAudio: preferred input is now %@", best ? [best portName] : @"system default");
     }
 }
 
 static void MKAudio_UpdateAudioSessionSettings(MKAudio *audio) {
-    OSStatus err;
-    UInt32 val, valSize;
-    BOOL audioInputAvailable = YES;
-    
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    MKAudioSettings settings;
+    [audio readAudioSettings:&settings];
 
-    // To be able to select the correct category, we must query whethe audio input is available.
-    valSize = sizeof(UInt32);
-    err = AudioSessionGetProperty(kAudioSessionProperty_AudioInputAvailable, &valSize, &val);
-    if (err != kAudioSessionNoError || valSize != sizeof(UInt32)) {
-        NSLog(@"MKAudio: unable to query for input availability.");
-        return;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    // AllowBluetooth (renamed AllowBluetoothHFP in the iOS 26 SDK) enables
+    // two-way headset audio. AllowBluetoothA2DP lets output-only devices
+    // (car stereos, speakers) work when no HFP device is present.
+    AVAudioSessionCategoryOptions opts = AVAudioSessionCategoryOptionMixWithOthers
+                                       | AVAudioSessionCategoryOptionAllowBluetooth
+                                       | AVAudioSessionCategoryOptionAllowBluetoothA2DP;
+#pragma clang diagnostic pop
+    // Play through the loudspeaker unless a headset is connected, or the user
+    // prefers the receiver (earpiece).
+    if (!settings.preferReceiverOverSpeaker) {
+        opts |= AVAudioSessionCategoryOptionDefaultToSpeaker;
     }
-    audioInputAvailable = (BOOL) val;
-    
-    if (audioInputAvailable) {
-        // The OverrideCategoryDefaultToSpeaker property makes us output to the speakers of the iOS device
-        // as long as there's not a headset connected. However, if the user prefers the audio to be output
-        // to the receiver, honor that.
-        MKAudioSettings settings;
-        [audio readAudioSettings:&settings];
-        val = 1;
-        if (settings.preferReceiverOverSpeaker) {
-            val = 0;
-        }
-        err = AudioSessionSetProperty(kAudioSessionProperty_OverrideCategoryDefaultToSpeaker, sizeof(val), &val);
-        if (err != kAudioSessionNoError) {
-            NSLog(@"MKAudio: unable to set OverrideCategoryDefaultToSpeaker property.");
-            return;
-        }
+
+    NSError *err = nil;
+    if (![session setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeDefault options:opts error:&err]) {
+        NSLog(@"MKAudio: unable to set audio session category: %@", err);
     }
+
+    // The session can reject this (e.g. a Bluetooth HFP link runs at 16kHz).
+    // That's fine: the audio units convert to SAMPLE_RATE for us.
+    if (![session setPreferredSampleRate:SAMPLE_RATE error:&err]) {
+        NSLog(@"MKAudio: unable to set preferred sample rate: %@", err);
+    }
+    // Mumble works in 10ms frames.
+    if (![session setPreferredIOBufferDuration:0.01 error:&err]) {
+        NSLog(@"MKAudio: unable to set preferred IO buffer duration: %@", err);
+    }
+
+    MKAudio_SelectPreferredInput();
+}
+
+static void MKAudio_SetupAudioSession(MKAudio *audio) {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    NSOperationQueue *main = [NSOperationQueue mainQueue];
+
+    MKAudio_UpdateAudioSessionSettings(audio);
+
+    // Phone calls, Siri, alarms, etc.
+    [nc addObserverForName:AVAudioSessionInterruptionNotification object:session queue:main usingBlock:^(NSNotification *note) {
+        NSUInteger type = [[[note userInfo] objectForKey:AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
+        if (type == AVAudioSessionInterruptionTypeBegan) {
+            NSLog(@"MKAudio: interruption began");
+            [audio stop];
+        } else if (type == AVAudioSessionInterruptionTypeEnded) {
+            NSLog(@"MKAudio: interruption ended");
+            // Unlike a media app, we resume regardless of the ShouldResume hint:
+            // being in a voice channel is an ongoing session the user expects back.
+            if ([audio _audioShouldBeRunning]) {
+                [audio restart];
+            }
+        }
+    }];
+
+    // Headsets connecting and disconnecting.
+    [nc addObserverForName:AVAudioSessionRouteChangeNotification object:session queue:main usingBlock:^(NSNotification *note) {
+        NSUInteger reason = [[[note userInfo] objectForKey:AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+        switch (reason) {
+            case AVAudioSessionRouteChangeReasonNewDeviceAvailable:
+            case AVAudioSessionRouteChangeReasonOldDeviceUnavailable:
+                break;
+            default:
+                // Override, CategoryChange, RouteConfigurationChange, etc. are
+                // mostly caused by our own session changes. Restarting on them
+                // would loop.
+                NSLog(@"MKAudio: audio route changed, skipping; reason=%lu", (unsigned long) reason);
+                return;
+        }
+        if ([audio _audioShouldBeRunning]) {
+            NSLog(@"MKAudio: audio route changed, restarting audio; reason=%lu", (unsigned long) reason);
+            [audio restart];
+        } else {
+            NSLog(@"MKAudio: audio route changed, stopping audio (because delegate said so); reason=%lu", (unsigned long) reason);
+            [audio stop];
+        }
+    }];
+
+    // The media server crashed: all audio objects are invalid and must be rebuilt.
+    [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:session queue:main usingBlock:^(NSNotification *note) {
+        NSLog(@"MKAudio: media services were reset");
+        if ([audio _audioShouldBeRunning]) {
+            [audio restart];
+        } else {
+            MKAudio_UpdateAudioSessionSettings(audio);
+        }
+    }];
 }
 #else
 static void MKAudio_SetupAudioSession(MKAudio *audio) {
@@ -356,14 +273,19 @@ static void MKAudio_UpdateAudioSessionSettings(MKAudio *audio) {
         _running = NO;
     }
 #if TARGET_OS_IPHONE == 1
-    AudioSessionSetActive(NO);
+    [[AVAudioSession sharedInstance] setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
 #endif
 }
 
 // Start the audio engine
 - (void) start {
 #if TARGET_OS_IPHONE == 1
-    AudioSessionSetActive(YES);
+    NSError *err = nil;
+    if (![[AVAudioSession sharedInstance] setActive:YES error:&err]) {
+        NSLog(@"MKAudio: unable to activate audio session: %@", err);
+    }
+    // Routes are only fully known once the session is active.
+    MKAudio_SelectPreferredInput();
 #endif
     @synchronized(self) {
 #if TARGET_OS_IPHONE == 1
@@ -466,22 +388,10 @@ static void MKAudio_UpdateAudioSessionSettings(MKAudio *audio) {
 
 - (BOOL) echoCancellationAvailable {
 #if TARGET_OS_IPHONE || TARGET_IPHONE_SIMULATOR
-    NSDictionary *dict = nil;
-    UInt32 valSize = sizeof(NSDictionary *);
-    OSStatus err = AudioSessionGetProperty(kAudioSessionProperty_AudioRouteDescription, &valSize, &dict);
-    if (err != kAudioSessionNoError) {
-        return NO;
-    }
-
-    NSArray *inputs = [dict objectForKey:(id)kAudioSession_AudioRouteKey_Inputs];
-    if ([inputs count] == 0) {
-        return NO;
-    }
-
-    NSDictionary *input = [inputs objectAtIndex:0]; 
-    NSString *inputKind = [input objectForKey:(id)kAudioSession_AudioRouteKey_Type];
-
-    if ([inputKind isEqualToString:(NSString *)kAudioSessionInputRoute_BuiltInMic])
+    // The voice processing unit's echo canceller is tuned for the built-in mic.
+    // Headsets do their own echo handling.
+    NSArray *inputs = [[[AVAudioSession sharedInstance] currentRoute] inputs];
+    if ([inputs count] > 0 && [[[inputs objectAtIndex:0] portType] isEqualToString:AVAudioSessionPortBuiltInMic])
         return YES;
 #endif
     return NO;
